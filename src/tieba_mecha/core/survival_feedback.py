@@ -18,6 +18,7 @@ import asyncio
 
 from ..db.crud import Database
 from .logger import log_info, log_warn
+from .survival_breaker import SurvivalRateBreaker
 
 # 近 N 天系统删除达到该数量时触发内容策略告警
 SYSTEM_DELETE_ALERT_THRESHOLD = 3
@@ -67,6 +68,7 @@ async def run_survival_check(
             return counts
 
         semaphore = asyncio.Semaphore(3)
+        dead_events: list[dict] = []  # 本轮死亡结论（存活率熔断的输入）
 
         async def _check_one(m):
             async with semaphore:
@@ -80,6 +82,7 @@ async def run_survival_check(
                         counts["alive"] += 1
                     elif status == "dead":
                         counts["dead"] += 1
+                        dead_events.append({"account_id": m.posted_account_id, "reason": reason})
                     else:
                         counts["unknown"] += 1
                     if item_cb:
@@ -104,6 +107,19 @@ async def run_survival_check(
                 await asyncio.sleep(0.5)  # 单路限速
 
         await asyncio.gather(*[_check_one(m) for m in materials])
+
+        # 存活率熔断消费本轮死亡结论（2026-11-30 hwdemtv5 事故整改：死亡数据此前
+        # 只落库不消费，静默删帖爬坡 7 天全程无刹车）。评估失败不影响检测本身。
+        if dead_events:
+            try:
+                for trip in await SurvivalRateBreaker(db).record_deaths(dead_events):
+                    if trip.get("suppressed"):
+                        await log_info(
+                            f"存活率熔断：账号id={trip['account_id']} 窗口内仍超阈"
+                            f"（24h:{trip['w24']}/72h:{trip['w72']}），冷却期内不重复触发"
+                        )
+            except Exception as ex:
+                await log_warn(f"存活率熔断评估失败（不影响检测）: {ex}")
 
         await log_info(
             f"存活检测完成: 检测{counts['checked']}/{counts['total']} "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 from typing import Optional
@@ -27,6 +28,30 @@ from ..models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _task_bound_account_ids(task: BatchPostTask) -> set[int]:
+    """解析任务绑定的账号 ID 集合：accounts_json ∪ config_json.account_ids。
+
+    两个存储点历史并存（账号池与 LaunchConfig 配置快照），绑定关系取并集；
+    解析失败的部分静默跳过（损坏的 JSON 不阻塞其余判断）。
+    """
+    ids: set[int] = set()
+    try:
+        for x in json.loads(task.accounts_json or "[]"):
+            if isinstance(x, int):
+                ids.add(x)
+    except (ValueError, TypeError):
+        pass
+    try:
+        cfg = json.loads(task.config_json or "{}")
+        cfg_ids = cfg.get("account_ids") if isinstance(cfg, dict) else None
+        for x in cfg_ids or []:
+            if isinstance(x, int):
+                ids.add(x)
+    except (ValueError, TypeError):
+        pass
+    return ids
 
 
 class BatchTaskRepository:
@@ -112,6 +137,20 @@ class BatchTaskRepository:
             )
             await session.commit()
             return (result.rowcount or 0) > 0
+    async def pause_batch_tasks_for_account(self, account_id: int) -> list[BatchPostTask]:
+        """暂停绑定指定账号的全部 pending 任务（主帖存活率熔断用），返回被暂停的任务。
+
+        绑定关系 = accounts_json ∪ config_json.account_ids（见 _task_bound_account_ids），
+        任一命中即算绑定；paused/running/completed 等其余状态不受影响
+        （复用 pause_batch_task 的 pending 条件更新口径）。
+        """
+        paused: list[BatchPostTask] = []
+        for task in await self.get_scheduled_batch_tasks():
+            if account_id not in _task_bound_account_ids(task):
+                continue
+            if await self.pause_batch_task(task.id):
+                paused.append(task)
+        return paused
     async def resume_batch_task(self, task_id: int) -> bool:
         """恢复暂停任务：仅当仍处于 paused 时复位为 pending。
 

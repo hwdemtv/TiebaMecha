@@ -22,6 +22,7 @@ from .ai_optimizer import AIOptimizer
 from .obfuscator import Obfuscator
 from .logger import log_info, log_warn, log_error
 from .auth import get_auth_manager, AuthStatus
+from .survival_breaker import SurvivalRateBreaker
 
 # 进程级“账号×贴吧”发帖权限黑名单：(account_id, fname) -> 原因。
 # mark_forum_banned 只在 forums 表已有该行时落库，账号未在应用内关注过该吧时
@@ -64,6 +65,19 @@ LINK_REPLY_ACCOUNT_MIN_GAP_DEFAULT = 120  # 单账号两次首评最短间隔（
 LINK_REPLY_RETRY_BACKOFF_STEPS = {2: 2.0, 3: 6.0}
 # 10-09 实证：1341 新格式连发 12 条（7条/5分钟），前 7 存活后 5 全吞，分界刀切=
 # 单账号频控阈值——积压释放必须节流，否则每条被吞都是一击
+
+# 带链首评吞评率告警（2026-12-01 hwdemtv5 封禁后补盲）：首评熔断只保单账号，
+# 不回答"整体吞评率是否在爬坡"。以可见性校验的结果事件（confirmed/swallowed）
+# 为样本，24h 滑动窗口内 被吞/(被吞+确认) 达阈值且样本足量时发系统通知；
+# 冷却期内不重复告警。账本独立于风控账本（link_reply_swallow_alert_ledger），
+# 读账失败 fail-open 只告警不阻断。
+LINK_REPLY_SWALLOW_ALERT_ENABLED_KEY = "link_reply_swallow_alert_enabled"
+LINK_REPLY_SWALLOW_ALERT_LEDGER_KEY = "link_reply_swallow_alert_ledger"
+LINK_REPLY_SWALLOW_ALERT_WINDOW_HOURS = 24
+LINK_REPLY_SWALLOW_ALERT_PERCENT_DEFAULT = 30
+LINK_REPLY_SWALLOW_ALERT_MIN_SAMPLE_DEFAULT = 5
+LINK_REPLY_SWALLOW_ALERT_COOLDOWN_HOURS_DEFAULT = 12
+LINK_REPLY_SWALLOW_ALERT_LEDGER_TTL_HOURS = 48  # 保留 2×窗口，防窗口边界抖动丢样本
 
 
 def record_permission_denied(account_id: int, fname: str, reason: str) -> bool:
@@ -1422,6 +1436,10 @@ class BatchPostManager:
         # 渐进式连续失败熔断器：连续失败N次后暂停，24h内重复触发逐级加重（状态持久化跨任务存续）
         failure_breaker = FailureCircuitBreaker(max_consecutive_failures=5, base_cooldown=30, db=self.db, scope="post")
         await failure_breaker.load()
+        # 主帖存活率熔断（2026-11-30 hwdemtv5 事故整改）：窗口内平台侧死亡超阈的账号
+        # 全程剔除出候选，防止手动恢复任务后立刻把账号放回火力位（闸门 fail-open）
+        survival_breaker = SurvivalRateBreaker(self.db)
+        survival_blocked_logged: set[int] = set()
         # 根据时段调整发帖延迟（复用顶部已创建的 time_dispatcher）
         delay_min, delay_max = time_dispatcher.get_adjusted_delay(task.delay_min, task.delay_max)
 
@@ -1440,11 +1458,19 @@ class BatchPostManager:
             base_target_fname = fnames[(material_ptr + task.forum_offset) % len(fnames)]
             
             # [死锁检测] 检查是否还有任何账号可用（非熔断、非封禁、非停用/过期/暂停代理）
+            survival_blocked_ids = await survival_breaker.blocked_ids(task.accounts)
+            if survival_blocked_ids and survival_blocked_ids != survival_blocked_logged:
+                await log_warn(
+                    f"存活率熔断剔除候选账号: {sorted(survival_blocked_ids)}"
+                    f"（窗口内平台侧死亡超阈，任务全程不放回）"
+                )
+                survival_blocked_logged = survival_blocked_ids
             available_account_ids = [
                 aid for aid in task.accounts
                 if not captcha_breaker.is_in_cooldown(aid)
                 and not failure_breaker.is_in_cooldown(aid)
                 and (aid in account_map and account_map[aid].status not in TERMINAL_ACCOUNT_STATUSES)
+                and aid not in survival_blocked_ids
             ]
             if not available_account_ids:
                 consecutive_no_account_skips += 1
@@ -2830,6 +2856,112 @@ class AutoBumpManager:
                 return now < ks[-1] + timedelta(hours=hours), len(ks), ks[-1]
         return False, 0, None
 
+    # ---- 带链首评吞评率告警（结果事件滑窗，独立账本，只告警不阻断）----
+
+    async def _load_swallow_alert_ledger(self) -> dict:
+        """读吞评率告警账本 {"swallowed": [ts], "confirmed": [ts], "last_alert_ts"}；损坏静默回空。"""
+        try:
+            raw = await self.db.get_setting(LINK_REPLY_SWALLOW_ALERT_LEDGER_KEY, "")
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        out: dict = {"swallowed": [], "confirmed": [], "last_alert_ts": None}
+        for kind in ("swallowed", "confirmed"):
+            v = data.get(kind)
+            if isinstance(v, list):
+                out[kind] = [t for t in v if isinstance(t, str)]
+        if isinstance(data.get("last_alert_ts"), str):
+            out["last_alert_ts"] = data["last_alert_ts"]
+        return out
+
+    async def _save_swallow_alert_ledger(self, ledger: dict) -> None:
+        try:
+            await self.db.set_setting(
+                LINK_REPLY_SWALLOW_ALERT_LEDGER_KEY, json.dumps(ledger, ensure_ascii=False)
+            )
+        except Exception as ex:
+            await log_warn(f"吞评率告警账本落库失败（不影响本次动作）: {ex}")
+
+    async def _evaluate_swallow_alert(self, ledger: dict, now) -> None:
+        """裁剪账本并按 24h 窗口评估吞评率，达阈值发通知（冷却期内静默）。
+
+        率 = 窗口内被吞判定数 / (被吞判定数 + 可见性确认数)；样本不足
+        min_sample 不评估（小样本率高是常态，纯噪音）。配置损坏回默认值。
+        """
+        from datetime import timedelta
+        try:
+            enabled = (await self.db.get_setting(LINK_REPLY_SWALLOW_ALERT_ENABLED_KEY, "true")).lower() != "false"
+            pct = int(await self.db.get_setting(
+                "link_reply_swallow_alert_percent", str(LINK_REPLY_SWALLOW_ALERT_PERCENT_DEFAULT)))
+            min_sample = int(await self.db.get_setting(
+                "link_reply_swallow_alert_min_sample", str(LINK_REPLY_SWALLOW_ALERT_MIN_SAMPLE_DEFAULT)))
+            cooldown_h = int(await self.db.get_setting(
+                "link_reply_swallow_alert_cooldown_hours", str(LINK_REPLY_SWALLOW_ALERT_COOLDOWN_HOURS_DEFAULT)))
+        except Exception:
+            enabled = True
+            pct = LINK_REPLY_SWALLOW_ALERT_PERCENT_DEFAULT
+            min_sample = LINK_REPLY_SWALLOW_ALERT_MIN_SAMPLE_DEFAULT
+            cooldown_h = LINK_REPLY_SWALLOW_ALERT_COOLDOWN_HOURS_DEFAULT
+
+        ttl_cutoff = now - timedelta(hours=LINK_REPLY_SWALLOW_ALERT_LEDGER_TTL_HOURS)
+
+        def _keep(ts_list: list[str]) -> list[str]:
+            kept = []
+            for t in ts_list:
+                try:
+                    if datetime.fromisoformat(t) >= ttl_cutoff:
+                        kept.append(t)
+                except (TypeError, ValueError):
+                    continue
+            return kept
+
+        ledger["swallowed"] = _keep(ledger["swallowed"])
+        ledger["confirmed"] = _keep(ledger["confirmed"])
+        await self._save_swallow_alert_ledger(ledger)
+        if not enabled:
+            return
+
+        window_cutoff = now - timedelta(hours=LINK_REPLY_SWALLOW_ALERT_WINDOW_HOURS)
+
+        def _count(ts_list: list[str]) -> int:
+            n = 0
+            for t in ts_list:
+                try:
+                    if datetime.fromisoformat(t) >= window_cutoff:
+                        n += 1
+                except (TypeError, ValueError):
+                    continue
+            return n
+
+        swallowed_n = _count(ledger["swallowed"])
+        confirmed_n = _count(ledger["confirmed"])
+        total = swallowed_n + confirmed_n
+        if total < max(1, min_sample):
+            return
+        rate = swallowed_n / total * 100
+        if rate < pct:
+            return
+        if ledger.get("last_alert_ts"):
+            try:
+                if now < datetime.fromisoformat(ledger["last_alert_ts"]) + timedelta(hours=cooldown_h):
+                    return  # 冷却期内静默
+            except (TypeError, ValueError):
+                pass  # 损坏的历史戳视为从未告警
+        ledger["last_alert_ts"] = now.isoformat(timespec="seconds")
+        await self._save_swallow_alert_ledger(ledger)
+        msg = (
+            f"近24h带链首评结果样本 {total} 条，被吞 {swallowed_n} 条（{rate:.0f}%，阈值{pct}%）。"
+            f"吞评率爬坡是账号被标记的先导信号（11-30 hwdemtv5 弧线）。"
+            f"建议：核对 sender 池健康、暂停首评观察或提高退避档位。"
+        )
+        await log_warn(f"⚠️ {msg}")
+        try:
+            await self.db.add_notification(type="warning", title="首评吞评率告警", message=msg)
+        except Exception:
+            pass  # 通知失败不影响校验主流程
+
     async def process_link_first_replies(self) -> int:
         """带链首评：主帖净文化（链接不进主帖，规避外链删除），链接走首评楼层。
 
@@ -3096,6 +3228,8 @@ class AutoBumpManager:
             verify_max_age_h = 24
         breaker_on, threshold, window_h, cooldown_h, escalate = await self._breaker_params()
         ledger = await self._load_reply_ledger()
+        # 吞评率告警账本：本轮每个可见性结论（确认/被吞）都记一笔，函数尾部统一评估
+        alert_ledger = await self._load_swallow_alert_ledger()
 
         async with self.db.async_session() as session:
             stmt = select(MaterialPool).where(and_(
@@ -3144,6 +3278,7 @@ class AutoBumpManager:
                         m.link_reply_pid = pid
                         await session.commit()
                 confirmed += 1
+                alert_ledger["confirmed"].append(now.isoformat(timespec="seconds"))
                 ledger["pending"].pop(str(material.id), None)
                 ledger["retry"].pop(str(material.id), None)  # 已闭环：已吞账号/退避记录随之作废
                 ledger.get("dead_seen", {}).pop(str(material.id), None)  # 帖子已恢复：再死再提醒
@@ -3154,6 +3289,7 @@ class AutoBumpManager:
                 # 同时按账本 pending 找到实际发出账号记一击（达阈值即熔断冷却，冷却时长
                 # 按窗口内击数渐进翻倍）；熔断开关关闭=纯旧行为：不记账、不记击。
                 # 已吞账号入 retry 段（换号不再上场）+ 分级退避（不再同轮立即重发）。
+                alert_ledger["swallowed"].append(now.isoformat(timespec="seconds"))
                 sender_aid = None
                 pend_entry = ledger["pending"].pop(str(material.id), None)
                 ledger.get("dead_seen", {}).pop(str(material.id), None)  # 帖子已恢复：再死再提醒
@@ -3206,6 +3342,11 @@ class AutoBumpManager:
                         f"物料 [{material.id}] 带链首评发出后楼层不可见，判定被吞({new_fail}/{max_fail})，"
                         f"退避{backoff_h:g}小时后换号重发"
                     )
+        # 本轮可见性结论入账后统一评估吞评率告警（只告警不阻断，失败不影响返回值）
+        try:
+            await self._evaluate_swallow_alert(alert_ledger, now)
+        except Exception as ex:
+            await log_warn(f"吞评率告警评估失败（不影响校验主流程）: {ex}")
         return confirmed
 
     async def _find_link_reply(self, tid: int, link_token: str) -> tuple[str, int | None]:
