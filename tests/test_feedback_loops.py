@@ -457,6 +457,34 @@ class TestSurvivalDetection:
         assert m.last_checked_at is not None and m.last_checked_at > checked_before
 
     @pytest.mark.asyncio
+    async def test_repeat_dead_verdicts_not_recounted_for_breaker(self, db, monkeypatch):
+        """旧死帖每轮复查不再重复入熔断账本：只记 prev≠dead 的转变。
+
+        12-06 观察期实测缺陷：存量死帖被轮转反复扫到反复追加 dead_events，
+        三号全部误触发（通知 17 条）、闸门误拦 hwdemtv1/1341。
+        """
+        self.db = db
+        from tieba_mecha.core.survival_breaker import LEDGER_KEY
+
+        mid, tid = await self._add_posted("重复判死帖")
+
+        async def fake_check(tid_):
+            return "dead", "deleted_unknown"
+
+        monkeypatch.setattr("tieba_mecha.core.post.check_post_survival", fake_check)
+        from tieba_mecha.core.survival_feedback import run_survival_check
+
+        first = await run_survival_check(db)
+        assert first["dead"] == 1
+        ledger1 = json.loads(await db.get_setting(LEDGER_KEY, "") or "{}")
+        assert len(ledger1.get("dead", {}).get("1", [])) == 1  # 首次判死入账 1 条
+
+        second = await run_survival_check(db)  # 同一帖再次复查仍 dead
+        assert second["dead"] == 1  # 轮次结论计数照常
+        ledger2 = json.loads(await db.get_setting(LEDGER_KEY, "") or "{}")
+        assert len(ledger2.get("dead", {}).get("1", [])) == 1  # 账本不再追加
+
+    @pytest.mark.asyncio
     async def test_rotation_recent_first_then_stale(self, db):
         """轮转排序：近 7 天新帖优先；老帖内从未测过 > 最久未测"""
         self.db = db

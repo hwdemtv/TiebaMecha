@@ -73,6 +73,7 @@ async def run_survival_check(
         async def _check_one(m):
             async with semaphore:
                 try:
+                    prev_status = m.survival_status  # 检测前档案值（m 为游离 ORM 对象，落库走独立 session 不回写）
                     status, reason = await check_post_survival(m.posted_tid)
                     if status in ("alive", "dead"):
                         await db.update_material_survival_status(m.id, status, reason)
@@ -82,7 +83,11 @@ async def run_survival_check(
                         counts["alive"] += 1
                     elif status == "dead":
                         counts["dead"] += 1
-                        dead_events.append({"account_id": m.posted_account_id, "reason": reason})
+                        # 熔断只记 prev≠dead 的转变：旧死帖每轮复查不再重复计数
+                        # （12-06 观察期实测缺陷：存量死帖反复凑数，三号全部误触发、
+                        # 闸门误拦 hwdemtv1/1341，恢复发帖会被"无可用账号"提前终止）
+                        if prev_status != "dead":
+                            dead_events.append({"account_id": m.posted_account_id, "reason": reason})
                     else:
                         counts["unknown"] += 1
                     if item_cb:
